@@ -1,0 +1,67 @@
+# Keeps the Supabase project behind AllStar Zone accounts from being paused for
+# inactivity (Free plan pauses a project after 7 days with no API activity).
+# Runs once a day and on demand from the Actions tab.
+name: Supabase keep-alive
+
+on:
+  schedule:
+    - cron: '23 4 * * *'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  ping:
+    name: Ping Supabase
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Ping the project API
+        env:
+          SUPABASE_URL: https://ozdyfervqvlrqciigdnt.supabase.co
+          SUPABASE_ANON_KEY: sb_publishable_eNoe5kJ45i6B7Bc9B0Q9ew_BrTIefxB
+        run: |
+          set -uo pipefail
+          fail=0
+
+          # 1) REST API, the same table the site reads (profiles).
+          body=$(mktemp)
+          status=$(curl -sS -o "$body" -w '%{http_code}' --max-time 30 \
+            -H "apikey: $SUPABASE_ANON_KEY" -H "Accept: application/json" \
+            "$SUPABASE_URL/rest/v1/profiles?select=id&limit=1") || status=000
+          echo "REST /rest/v1/profiles?select=id&limit=1 -> HTTP $status"
+          head -c 300 "$body"; echo
+
+          case "$status" in
+            200|206) echo "REST OK" ;;
+            401)
+              if grep -q '42501' "$body"; then
+                echo "REST reached the project but the anon role has no SELECT grant on profiles."
+                echo "That is the table's normal security setup for anonymous callers; the request still counts as project activity."
+              else
+                echo "::error::REST returned 401 for a reason other than a missing anon grant"
+                fail=1
+              fi ;;
+            *)
+              echo "::error::REST request failed with HTTP $status"
+              fail=1 ;;
+          esac
+
+          # 2) Auth API health, a plain 200 proves the project is awake and serving.
+          health=$(mktemp)
+          hstatus=$(curl -sS -o "$health" -w '%{http_code}' --max-time 30 \
+            -H "apikey: $SUPABASE_ANON_KEY" -H "Accept: application/json" \
+            "$SUPABASE_URL/auth/v1/health") || hstatus=000
+          echo "AUTH /auth/v1/health -> HTTP $hstatus"
+          head -c 300 "$health"; echo
+          if [ "$hstatus" != "200" ]; then
+            echo "::error::Auth health check failed with HTTP $hstatus"
+            fail=1
+          fi
+
+          if [ "$fail" != "0" ]; then
+            echo "::error::Supabase keep-alive failed; the project may be paused or unreachable."
+            exit 1
+          fi
+          echo "Supabase project is awake."
